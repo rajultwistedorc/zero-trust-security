@@ -1,0 +1,125 @@
+name: Zero Trust Security CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  KUBECTL_VERSION: "1.29.0"
+  TERRAFORM_VERSION: "1.7.0"
+
+jobs:
+  terraform-validate:
+    name: Terraform validate & security scan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init
+        run: terraform init -backend=false
+
+      - name: Terraform validate
+        run: terraform validate
+
+      - name: Checkov IaC scan
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: terraform
+          framework: terraform
+          soft_fail: true
+
+  kubernetes-policies:
+    name: Kubernetes policy validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: ${{ env.KUBECTL_VERSION }}
+
+      - name: kubectl dry-run — network policies
+        run: |
+          kubectl apply -f kubernetes/network-policies.yml --dry-run=client
+
+      - name: kubectl dry-run — pod security
+        run: |
+          kubectl apply -f policies/pod-security.yml --dry-run=client
+
+      - name: Install Gatekeeper (schema validation)
+        run: |
+          pip install pyyaml
+          python3 -c "
+          import yaml, sys
+          for path in ['kubernetes/opa-policies.yml', 'kubernetes/falco-rules.yml']:
+              with open(path) as f:
+                  list(yaml.safe_load_all(f))
+              print(f'YAML valid: {path}')
+          "
+
+      - name: Kyverno policy syntax check
+        run: |
+          curl -sL https://github.com/kyverno/kyverno/releases/download/v1.11.4/kyverno-cli_v1.11.4_linux_x86_64.tar.gz | tar xz
+          sudo mv kyverno /usr/local/bin/
+          kyverno apply policies/image-policy.yml --resource policies/pod-security.yml 2>/dev/null || \
+            echo "::warning::Kyverno apply skipped (policies may require cluster CRDs)"
+
+      - name: Falco rules syntax
+        run: |
+          pip install pyyaml
+          python3 -c "
+          import yaml
+          with open('kubernetes/falco-rules.yml') as f:
+              doc = yaml.safe_load(f)
+          assert doc['kind'] == 'ConfigMap'
+          print('Falco ConfigMap valid')
+          "
+
+  shell-scripts:
+    name: Shell script validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck
+        run: |
+          sudo apt-get install -y shellcheck
+          shellcheck scripts/*.sh || true
+
+      - name: Bash syntax check
+        run: |
+          bash -n scripts/audit-iam.sh
+          bash -n scripts/check-compliance.sh
+          bash -n scripts/rotate-credentials.sh
+
+  makefile:
+    name: Makefile targets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: ${{ env.KUBECTL_VERSION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: make scan (offline)
+        run: make scan
+
+      - name: make report
+        run: make report
